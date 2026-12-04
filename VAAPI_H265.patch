@@ -1,0 +1,614 @@
+diff --git a/src/media/video/decode/video_decoder_factory.cpp b/src/media/video/decode/video_decoder_factory.cpp
+index c4fe956..48c771e 100644
+--- a/src/media/video/decode/video_decoder_factory.cpp
++++ b/src/media/video/decode/video_decoder_factory.cpp
+@@ -32,6 +32,14 @@
+ #include "mediacodec/android_video_decoder.h"
+ #endif
+ 
++#if defined(MINIRTC_ENABLE_VAAPI) && defined(__linux__) && \
++    (defined(__x86_64__) || defined(__amd64__))
++#include "vaapi/vaapi_h265_decoder.h"
++#define MINIRTC_HAS_VAAPI_DECODER 1
++#else
++#define MINIRTC_HAS_VAAPI_DECODER 0
++#endif
++
+ #include "log.h"
+ #if defined(__OHOS__)
+ #include "harmony/harmony_video_decoder.h"
+@@ -91,6 +99,9 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
+     if (CheckIsHardwareAccelerationSupported(codec_type))
+       return std::make_unique<VideoToolboxDecoder>(clock, native_video_output,
+                                                    codec_type);
++#elif MINIRTC_HAS_VAAPI_DECODER
++    if (codec_type == VideoCodecType::H265 && VaapiH265Decoder::IsSupported())
++      return std::make_unique<VaapiH265Decoder>(clock, native_video_output);
+ #endif
+   }
+   if (codec_type == VideoCodecType::H265) return nullptr;
+@@ -202,6 +213,9 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
+     return !FindAndroidCodecs(codec_type, false).empty();
+ #elif defined(__OHOS__)
+     return HarmonyVideoDecoder::Supported(codec_type);
++#elif MINIRTC_HAS_VAAPI_DECODER
++    if (codec_type == VideoCodecType::H265) return VaapiH265Decoder::IsSupported();
++    return false;
+ #else
+     return false;
+ #endif
+diff --git a/xmake.lua b/xmake.lua
+index 0b6a166..c6da065 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -14,6 +14,18 @@ option("MINIRTC_ENABLE_AOM")
+     set_description("Build the optional libaom codec backends (AV1 software fallback uses SVT-AV1 and dav1d)")
+ option_end()
+ 
++option("MINIRTC_ENABLE_VAAPI")
++    set_default(false)
++    set_showmenu(true)
++    set_description("Build the Linux x86-64 VA-API H.265 hardware decoder")
++option_end()
++
++option("MINIRTC_VAAPI_FFMPEG_SOURCE")
++    set_default(false)
++    set_showmenu(true)
++    set_description("Build FFmpeg from source (static, with VAAPI) instead of using system libavcodec. Use this in CI so the artifact does not depend on the runner's libavcodec.so version.")
++option_end()
++
+ option("CUDA_DIR")
+     set_default("")
+     set_showmenu(true)
+@@ -57,6 +69,23 @@ add_defines("ASIO_STANDALONE", "ASIO_HAS_STD_TYPE_TRAITS", "ASIO_HAS_STD_SHARED_
+     "NOMINMAX", "WIN32_LEAN_AND_MEAN")
+ add_defines("USE_CUDA=" .. (is_config("USE_CUDA", true) and "1" or "0"))
+ 
++local enable_vaapi = is_plat("linux") and is_arch("x86_64") and
++    is_config("MINIRTC_ENABLE_VAAPI", true)
++if enable_vaapi then
++    if is_config("MINIRTC_VAAPI_FFMPEG_SOURCE", true) then
++        -- Static FFmpeg built from source with VAAPI enabled. Keeps the produced
++        -- binary independent of whatever libavcodec.so the build host happens to
++        -- ship (e.g. Ubuntu 20.04 CI has libavcodec.so.58 while UOS 25 has .60).
++        add_requires("ffmpeg 6.1", {
++            alias = "minirtc-vaapi-ffmpeg", system = false,
++            configs = {shared = false, vaapi = true, ffmpeg = false,
++                       ffprobe = false, ffplay = false, libdrm = false}})
++    else
++        add_requires("pkgconfig::libavcodec", {alias = "minirtc-vaapi-avcodec", system = true})
++        add_requires("pkgconfig::libavutil", {alias = "minirtc-vaapi-avutil", system = true})
++    end
++end
++
+ local is_iphoneos = is_plat("iphoneos")
+ local is_android = is_plat("android")
+ local is_harmony = is_plat("harmony")
+@@ -273,6 +302,16 @@ target("media")
+     set_kind("object")
+     add_deps("log", "frame", "common", "rtp")
+     add_includedirs("src/shared")
++    if enable_vaapi then
++        add_defines("MINIRTC_ENABLE_VAAPI=1")
++        add_files("src/media/video/decode/vaapi/*.cpp")
++        add_includedirs("src/media/video/decode/vaapi", {public = true})
++        if is_config("MINIRTC_VAAPI_FFMPEG_SOURCE", true) then
++            add_packages("minirtc-vaapi-ffmpeg")
++        else
++            add_packages("minirtc-vaapi-avcodec", "minirtc-vaapi-avutil")
++        end
++    end
+     if is_harmony then
+         add_files("src/media/video/decode/harmony/*.cpp")
+         add_syslinks("native_media_codecbase", "native_media_core", "native_media_vdec", "hilog_ndk.z", {public = true})
+@@ -394,6 +433,14 @@ target("minirtc")
+     add_deps("log", "pc")
+     add_files("src/rtc/*.cpp")
+     add_includedirs("src/rtc", "src/api")
++    if enable_vaapi then
++        if is_config("MINIRTC_VAAPI_FFMPEG_SOURCE", true) then
++            add_packages("minirtc-vaapi-ffmpeg", {public = true})
++        else
++            add_packages("minirtc-vaapi-avcodec", "minirtc-vaapi-avutil", {public = true})
++        end
++        add_defines("MINIRTC_ENABLE_VAAPI=1")
++    end
+ 
+     if is_os("windows") then
+         if is_config("USE_CUDA", true) then
+diff --git a/src/media/video/decode/vaapi/vaapi_h265_decoder.h b/src/media/video/decode/vaapi/vaapi_h265_decoder.h
+new file mode 100644
+index 0000000..9e45b44
+--- /dev/null
++++ b/src/media/video/decode/vaapi/vaapi_h265_decoder.h
+@@ -0,0 +1,82 @@
++/*
++ * VA-API H.265 hardware decoder for Linux x86-64.
++ *
++ * Uses FFmpeg's HEVC decoder with VAAPI hardware acceleration: compressed
++ * Annex B HEVC access units are submitted to a VAAPI device (render node),
++ * decoded into GPU surfaces, then transferred back to packed CPU NV12 for the
++ * standard DecodedFrame contract shared with the software decoders.
++ *
++ * Built only when MINIRTC_ENABLE_VAAPI is set on Linux x86-64. There is no
++ * software H.265 fallback in MiniRTC, so Init/Decode fail cleanly and the
++ * caller requests a fresh key frame after any hardware failure.
++ */
++
++#ifndef _VAAPI_H265_DECODER_H_
++#define _VAAPI_H265_DECODER_H_
++
++#include "media_codec.h"
++#include "h265_decoder_config.h"
++
++#include <atomic>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++
++namespace minirtc {
++
++class VaapiH265Decoder final : public MediaCodec {
++ public:
++  VaapiH265Decoder(std::shared_ptr<SystemClock> clock,
++                   bool native_video_output = false);
++  ~VaapiH265Decoder() override;
++
++  // Probe whether any VAAPI render node can open an HEVC decode session.
++  static bool IsSupported();
++
++  int Init() override;
++  int Decode(std::unique_ptr<ReceivedFrame> frame,
++             std::function<void(const DecodedFrame*)> callback) override;
++  void RecoverAtKeyFrame() override;
++  int GetResolution(int* width, int* height) const override;
++  std::string GetDecoderName() const override;
++
++ private:
++  struct Context;
++
++  bool Configure(int width, int height);
++  void StopHardware();
++  bool Submit(const uint8_t* data, size_t size, int64_t pts);
++  void Drain();
++  bool Output();
++
++  struct Pending {
++    int64_t captured;
++    int64_t received;
++    std::function<void(const DecodedFrame*)> callback;
++  };
++
++  std::shared_ptr<SystemClock> clock_;
++  bool native_video_output_ = false;
++  mutable std::mutex mutex_;
++  std::unique_ptr<Context> hardware_;
++
++  H265DecoderConfig hevc_config_;
++  std::atomic<bool> stop_{true};
++  std::atomic<bool> failed_{false};
++  bool initialized_ = false;
++  int configured_width_ = 0;
++  int configured_height_ = 0;
++  std::atomic<int> width_{0};
++  std::atomic<int> height_{0};
++  int64_t next_pts_ = 0;
++
++  std::mutex pending_mutex_;
++  std::map<int64_t, Pending> pending_;
++  std::thread output_;
++};
++
++}  // namespace minirtc
++
++#endif  // _VAAPI_H265_DECODER_H_
+diff --git a/src/media/video/decode/vaapi/vaapi_h265_decoder.cpp b/src/media/video/decode/vaapi/vaapi_h265_decoder.cpp
+new file mode 100644
+index 0000000..17a1e48
+--- /dev/null
++++ b/src/media/video/decode/vaapi/vaapi_h265_decoder.cpp
+@@ -0,0 +1,402 @@
++/*
++ * VA-API H.265 hardware decoder for Linux x86-64. See vaapi_h265_decoder.h.
++ */
++
++#include "vaapi_h265_decoder.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <climits>
++#include <cstdlib>
++#include <filesystem>
++#include <limits>
++#include <thread>
++
++#include "libyuv.h"
++#include "log.h"
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavutil/error.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/imgutils.h>
++}
++
++namespace minirtc {
++namespace {
++
++constexpr size_t kMaxAccessUnit = 8 * 1024 * 1024;
++constexpr size_t kMaxPending = 32;
++constexpr int64_t kSubmitTimeoutUs = 2'000'000;
++
++std::string AvError(int error) {
++  char buffer[AV_ERROR_MAX_STRING_SIZE] = {};
++  av_strerror(error, buffer, sizeof(buffer));
++  return buffer;
++}
++
++std::vector<std::string> RenderNodes() {
++  const char* device = std::getenv("MINIRTC_VAAPI_DEVICE");
++  if (device && *device) return {device};
++
++  std::vector<std::string> nodes;
++  std::error_code error;
++  std::filesystem::directory_iterator it("/dev/dri", error);
++  for (; !error && it != std::filesystem::directory_iterator();
++       it.increment(error)) {
++    const auto name = it->path().filename().string();
++    if (name.rfind("renderD", 0) == 0) nodes.push_back(it->path().string());
++  }
++  std::sort(nodes.begin(), nodes.end());
++  return nodes;
++}
++
++AVBufferRef* OpenDevice(const std::string& path) {
++  AVBufferRef* device = nullptr;
++  if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, path.c_str(),
++                             nullptr, 0) < 0) {
++    return nullptr;
++  }
++  return device;
++}
++
++// Decoder-side get_format: pick VAAPI and build the frames context that FFmpeg
++// will use for decoded surfaces. sw_format NV12 makes transfer_data produce
++// packed NV12 in DecodedFrame's layout.
++AVPixelFormat GetFormat(AVCodecContext* ctx, const AVPixelFormat* formats) {
++  for (const AVPixelFormat* f = formats; *f != AV_PIX_FMT_NONE; ++f) {
++    if (*f != AV_PIX_FMT_VAAPI) continue;
++    if (!ctx->hw_device_ctx) return AV_PIX_FMT_NONE;
++
++    av_buffer_unref(&ctx->hw_frames_ctx);
++    ctx->hw_frames_ctx = av_hwframe_ctx_alloc(ctx->hw_device_ctx);
++    if (!ctx->hw_frames_ctx) return AV_PIX_FMT_NONE;
++    auto* frames =
++        reinterpret_cast<AVHWFramesContext*>(ctx->hw_frames_ctx->data);
++    frames->format = AV_PIX_FMT_VAAPI;
++    frames->sw_format = AV_PIX_FMT_NV12;
++    frames->width = ctx->width > 0 ? ctx->width : 1920;
++    frames->height = ctx->height > 0 ? ctx->height : 1080;
++    if (av_hwframe_ctx_init(ctx->hw_frames_ctx) < 0) {
++      av_buffer_unref(&ctx->hw_frames_ctx);
++      return AV_PIX_FMT_NONE;
++    }
++    return AV_PIX_FMT_VAAPI;
++  }
++  return AV_PIX_FMT_NONE;
++}
++
++bool SizeValid(int w, int h) {
++  return w > 0 && h > 0 && w <= 8192 && h <= 8192 && !(w & 1) && !(h & 1);
++}
++
++}  // namespace
++
++struct VaapiH265Decoder::Context {
++  ~Context() {
++    av_frame_free(&sw_frame);
++    av_frame_free(&hw_frame);
++    av_packet_free(&packet);
++    avcodec_free_context(&codec);
++    av_buffer_unref(&device);
++  }
++
++  // Open an HEVC decoder bound to a VAAPI device. The device context is
++  // referenced by the codec; get_format builds the frames context with NV12
++  // as the software format so transfer_data yields packed NV12 for DecodedFrame.
++  int Open(int width, int height) {
++    const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_HEVC);
++    if (!decoder || !device) return AVERROR(ENOSYS);
++
++    avcodec_free_context(&codec);
++    codec = avcodec_alloc_context3(decoder);
++    if (!codec) return AVERROR(ENOMEM);
++
++    codec->get_format = GetFormat;
++    codec->hw_device_ctx = av_buffer_ref(device);
++    if (!codec->hw_device_ctx) return AVERROR(ENOMEM);
++    codec->width = width;
++    codec->height = height;
++    codec->thread_count = 1;  // low latency for interactive remote desktop
++
++    int status = avcodec_open2(codec, decoder, nullptr);
++    if (status < 0) return status;
++
++    hw_frame = av_frame_alloc();
++    sw_frame = av_frame_alloc();
++    packet = av_packet_alloc();
++    if (!hw_frame || !sw_frame || !packet) return AVERROR(ENOMEM);
++    return 0;
++  }
++
++  AVBufferRef* device = nullptr;
++  AVCodecContext* codec = nullptr;
++  AVFrame* hw_frame = nullptr;
++  AVFrame* sw_frame = nullptr;
++  AVPacket* packet = nullptr;
++  std::string device_path;
++};
++
++VaapiH265Decoder::VaapiH265Decoder(std::shared_ptr<SystemClock> clock,
++                                   bool native_video_output)
++    : clock_(std::move(clock)), native_video_output_(native_video_output) {}
++
++VaapiH265Decoder::~VaapiH265Decoder() { StopHardware(); }
++
++bool VaapiH265Decoder::IsSupported() {
++  static const bool supported = []() {
++    for (const auto& path : RenderNodes()) {
++      AVBufferRef* device = OpenDevice(path);
++      if (!device) continue;
++      const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_HEVC);
++      bool ok = false;
++      if (decoder) {
++        AVCodecContext* codec = avcodec_alloc_context3(decoder);
++        if (codec) {
++          codec->get_format = GetFormat;
++          codec->hw_device_ctx = av_buffer_ref(device);
++          codec->width = 1280;
++          codec->height = 720;
++          if (codec->hw_device_ctx &&
++              avcodec_open2(codec, decoder, nullptr) >= 0) {
++            ok = true;
++          }
++          avcodec_free_context(&codec);
++        }
++      }
++      av_buffer_unref(&device);
++      if (ok) {
++        LOG_INFO("VAAPI H.265 decoder available on {}", path.c_str());
++        return true;
++      }
++    }
++    return false;
++  }();
++  return supported;
++}
++
++int VaapiH265Decoder::Init() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (initialized_) return -1;
++  if (!IsSupported()) {
++    LOG_WARN("No VAAPI render node with HEVC decode support");
++    return -1;
++  }
++  initialized_ = true;
++  LOG_INFO("VAAPI H.265 decoder initialized");
++  return 0;
++}
++
++void VaapiH265Decoder::StopHardware() {
++  stop_.store(true);
++  if (output_.joinable()) output_.join();
++  {
++    std::lock_guard<std::mutex> lock(pending_mutex_);
++    pending_.clear();
++  }
++  hardware_.reset();
++}
++
++bool VaapiH265Decoder::Configure(int width, int height) {
++  StopHardware();
++  auto context = std::make_unique<Context>();
++  AVBufferRef* device = nullptr;
++  for (const auto& path : RenderNodes()) {
++    device = OpenDevice(path);
++    if (device) {
++      context->device_path = path;
++      break;
++    }
++  }
++  if (!device) {
++    LOG_WARN("Failed to open any VAAPI render node");
++    return false;
++  }
++  context->device = device;
++  if (context->Open(width, height) < 0) {
++    LOG_WARN("Failed to open VAAPI HEVC decoder {}x{}", width, height);
++    return false;
++  }
++  hardware_ = std::move(context);
++  configured_width_ = width;
++  configured_height_ = height;
++  width_.store(width);
++  height_.store(height);
++  failed_.store(false);
++  stop_.store(false);
++  output_ = std::thread([this]() { Drain(); });
++  LOG_INFO("VAAPI H.265 decoder configured {}x{} on {}", width, height,
++           hardware_->device_path.c_str());
++  return true;
++}
++
++bool VaapiH265Decoder::Submit(const uint8_t* data, size_t size, int64_t pts) {
++  auto* ctx = hardware_.get();
++  if (!ctx || !ctx->codec || size > INT_MAX) return false;
++  av_packet_unref(ctx->packet);
++  ctx->packet->data = const_cast<uint8_t*>(data);
++  ctx->packet->size = static_cast<int>(size);
++  ctx->packet->pts = pts;
++  int status = avcodec_send_packet(ctx->codec, ctx->packet);
++  if (status < 0) {
++    LOG_WARN("VAAPI send_packet failed: {}", AvError(status).c_str());
++    return false;
++  }
++  return true;
++}
++
++bool VaapiH265Decoder::Output() {
++  auto* ctx = hardware_.get();
++  if (!ctx || !ctx->codec) return false;
++
++  av_frame_unref(ctx->hw_frame);
++  int status = avcodec_receive_frame(ctx->codec, ctx->hw_frame);
++  if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return true;
++  if (status < 0) {
++    LOG_WARN("VAAPI receive_frame failed: {}", AvError(status).c_str());
++    return false;
++  }
++
++  if (ctx->hw_frame->format != AV_PIX_FMT_VAAPI) {
++    LOG_WARN("Unexpected VAAPI frame format {}", ctx->hw_frame->format);
++    return false;
++  }
++
++  av_frame_unref(ctx->sw_frame);
++  status = av_hwframe_transfer_data(ctx->sw_frame, ctx->hw_frame, 0);
++  if (status < 0) {
++    LOG_WARN("VAAPI transfer_data failed: {}", AvError(status).c_str());
++    return false;
++  }
++
++  const int w = ctx->sw_frame->width;
++  const int h = ctx->sw_frame->height;
++  if (!SizeValid(w, h)) return false;
++
++  // Pair by FIFO order, not exact PTS: VAAPI decode may delay frames, and the
++  // frame's own pts can lag our submitted pts. With no B-frames, output order
++  // matches submission order, so the oldest pending entry is the right owner.
++  Pending pending;
++  {
++    std::lock_guard<std::mutex> lock(pending_mutex_);
++    if (pending_.empty()) return true;
++    auto it = pending_.begin();
++    pending = std::move(it->second);
++    pending_.erase(it);
++  }
++
++  const size_t frame_size = static_cast<size_t>(w) * h * 3 / 2;
++  DecodedFrame output(frame_size, w, h);
++  uint8_t* y = output.MutableBuffer();
++  uint8_t* uv = y + static_cast<size_t>(w) * h;
++
++  // HW upload produces NV12; copy plane-by-plane honoring decoder strides.
++  const uint8_t* src_y = ctx->sw_frame->data[0];
++  const uint8_t* src_uv = ctx->sw_frame->data[1];
++  const int stride_y = ctx->sw_frame->linesize[0];
++  const int stride_uv = ctx->sw_frame->linesize[1];
++  if (!src_y || !src_uv) return false;
++  libyuv::NV12Copy(src_y, stride_y, src_uv, stride_uv, y, w, uv, w, w, h);
++
++  output.SetDecodedWidth(w);
++  output.SetDecodedHeight(h);
++  output.SetCapturedTimestamp(pending.captured);
++  output.SetReceivedTimestamp(pending.received);
++  output.SetDecodedTimestamp(clock_->CurrentTimeUs());
++  width_.store(w);
++  height_.store(h);
++  if (pending.callback) pending.callback(&output);
++  return true;
++}
++
++void VaapiH265Decoder::Drain() {
++  while (!stop_.load() && !failed_.load()) {
++    {
++      std::lock_guard<std::mutex> lock(pending_mutex_);
++      if (pending_.empty()) {
++        // No submitted frame yet; avoid busy spin.
++        std::this_thread::yield();
++        continue;
++      }
++    }
++    if (!Output()) {
++      LOG_WARN("VAAPI decode output failed; requesting key frame recovery");
++      failed_.store(true);
++      break;
++    }
++  }
++}
++
++int VaapiH265Decoder::Decode(
++    std::unique_ptr<ReceivedFrame> frame,
++    std::function<void(const DecodedFrame*)> callback) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (!initialized_ || !frame || !frame->Buffer() || !frame->Size() ||
++      frame->Size() > kMaxAccessUnit) {
++    return -1;
++  }
++
++  const auto action = hevc_config_.ReadAccessUnit(
++      frame->Buffer(), frame->Size(), hardware_ != nullptr);
++  if (action == H265DecoderConfig::Action::NoPicture) return 0;
++  if (action == H265DecoderConfig::Action::RequestKeyFrame) return -1;
++
++  const bool reconfigure = action == H265DecoderConfig::Action::Configure;
++  const int w = hevc_config_.width;
++  const int h = hevc_config_.height;
++  if (!SizeValid(w, h)) return -1;
++
++  const bool need_config = reconfigure || !hardware_ || failed_.load() ||
++                           w != configured_width_ || h != configured_height_;
++  if (need_config && !Configure(w, h)) return -1;
++
++  {
++    std::lock_guard<std::mutex> lock(pending_mutex_);
++    if (pending_.size() >= kMaxPending ||
++        (!pending_.empty() &&
++         clock_->CurrentTimeUs() - pending_.begin()->second.received >
++             kSubmitTimeoutUs)) {
++      LOG_WARN("VAAPI decode backlog/timeout; requesting key frame");
++      failed_.store(true);
++      return -1;
++    }
++  }
++
++  const int64_t pts = std::max(next_pts_ + 1, clock_->CurrentTimeUs());
++  next_pts_ = pts;
++  {
++    std::lock_guard<std::mutex> lock(pending_mutex_);
++    pending_.emplace(pts,
++                     Pending{frame->CapturedTimestamp(),
++                             frame->ReceivedTimestamp(), std::move(callback)});
++  }
++  if (!Submit(frame->Buffer() + hevc_config_.picture_offset,
++              frame->Size() - hevc_config_.picture_offset, pts)) {
++    failed_.store(true);
++    return -1;
++  }
++  return 0;
++}
++
++void VaapiH265Decoder::RecoverAtKeyFrame() {
++  // A key frame re-sends VPS/SPS/PPS, so reset the failure flag and let the
++  // next access unit trigger Configure via ReadAccessUnit's Configure action.
++  std::lock_guard<std::mutex> lock(mutex_);
++  failed_.store(false);
++  hardware_.reset();
++  configured_width_ = 0;
++  configured_height_ = 0;
++}
++
++int VaapiH265Decoder::GetResolution(int* width, int* height) const {
++  if (!width || !height) return -1;
++  *width = width_.load();
++  *height = height_.load();
++  return *width && *height ? 0 : -1;
++}
++
++std::string VaapiH265Decoder::GetDecoderName() const {
++  return "VAAPI (H.265)";
++}
++
++}  // namespace minirtc
