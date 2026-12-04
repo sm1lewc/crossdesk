@@ -1,0 +1,87 @@
+name: Build CrossDesk with VAAPI H.265 (Linux amd64)
+
+# 在 fork 的 crossdesk 仓库中 workflows 触发：Actions -> 本 workflow -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，例如 1.7.8-vaapi"
+        required: false
+        default: "1.7.8-vaapi"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-vaapi:
+    name: Build Linux amd64 (VAAPI H.265)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    container:
+      # 用官方构建镜像，依赖齐全；glibc 2.31 基线，UOS 25 (2.38) 可运行
+      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+      options: --user root
+    env:
+      LEGAL_VERSION: ${{ inputs.version }}
+      XMAKE_GLOBALDIR: /data
+      CUDA_PATH: /usr/local/cuda
+
+    steps:
+      - name: Checkout code (with submodules)
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: 3.1.1
+          cache-key: vaapi-ubuntu20.04
+
+      # 静态 FFmpeg 6.1 需要 libva 头文件来启用 VAAPI hwaccel。
+      # 产物链接的是静态 libavcodec，运行时仍用目标机 (UOS 25) 的 libva.so。
+      - name: Install VAAPI build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libva-dev libva-drm2
+          pkg-config --exists libva libva-drm
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Apply VAAPI H.265 decoder patch to minirtc
+        working-directory: deps/submodules/minirtc
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git apply --check ../../../VAAPI_H265.patch
+          git apply ../../../VAAPI_H265.patch
+          test -f src/media/video/decode/vaapi/vaapi_h265_decoder.cpp
+          echo "VAAPI patch applied."
+
+      - name: Build CrossDesk (VAAPI)
+        run: |
+          xmake f -v -m release --CROSSDESK_VERSION=${LEGAL_VERSION} --USE_CUDA=false --USE_WAYLAND=true \
+            --MINIRTC_ENABLE_VAAPI=y --MINIRTC_VAAPI_FFMPEG_SOURCE=y \
+            --cc=gcc-10 --cxx=g++-10 --root -y
+          xmake b -vy --root crossdesk
+
+      - name: Package
+        run: |
+          chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
+          ./apps/desktop/scripts/linux/pkg_amd64.sh ${LEGAL_VERSION}
+
+      - name: Verify glibc baseline
+        run: |
+          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-linux-amd64-${LEGAL_VERSION}.deb"
+          VERIFY_DIR="${RUNNER_TEMP}/crossdesk-glibc-check"
+          install -d "${VERIFY_DIR}"
+          dpkg-deb --extract "${PACKAGE_FILE}" "${VERIFY_DIR}"
+          verify-crossdesk-glibc-baseline "${VERIFY_DIR}" 2.31
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-vaapi-amd64
+          path: |
+            crossdesk-linux-amd64-${{ inputs.version }}.deb
+            crossdesk-virtual-desktop-xfce-linux-amd64-${{ inputs.version }}.deb
+          if-no-files-found: error
